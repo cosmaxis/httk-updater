@@ -74,6 +74,22 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
           "$hash  httk-launcher.exe" | Out-File -FilePath "$exe.sha256" -Encoding ascii
 
+      - name: Ensure GitHub CLI
+        shell: pwsh
+        run: |
+          if (Get-Command gh -ErrorAction SilentlyContinue) { Write-Host 'GitHub CLI already installed'; exit 0 }
+          $version = '2.106.0'
+          $zip = Join-Path $env:TEMP "gh-$version-windows-arm64.zip"
+          Invoke-WebRequest -Uri "https://github.com/cli/cli/releases/download/v$version/gh_${version}_windows_arm64.zip" -OutFile $zip -UseBasicParsing -TimeoutSec 180
+          $expected = '6099b15d88eb96b7955050e84bd002432f9572857402d7f342c87cfaeaa83082'
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "GitHub CLI checksum mismatch: $actual" }
+          $dest = Join-Path $env:TEMP "gh-$version"
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+          $gh = Get-ChildItem -LiteralPath $dest -Recurse -Filter gh.exe | Select-Object -First 1
+          if (-not $gh) { throw 'gh.exe missing after extraction' }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $gh.Directory.FullName
+
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
