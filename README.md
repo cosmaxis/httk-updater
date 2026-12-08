@@ -89,7 +89,7 @@ CI runs the same suite plus a syntax check and a UTF-8 BOM check on every push â
 
 ### Native launcher
 
-Prerequisites: Rust stable (`rustup`); the MSVC toolchain is recommended (CI builds with `stable-x86_64-pc-windows-msvc`; the GNU toolchain also works if `dlltool`/`windres` are on `PATH`).
+Prerequisites: Rust stable (`rustup`); the MSVC toolchain is recommended (CI builds with native ARM64 Rust targeting `x86_64-pc-windows-msvc`; the GNU toolchain also works if `dlltool`/`windres` are on `PATH`).
 
 ```powershell
 cd launcher

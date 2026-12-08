@@ -32,5 +32,6 @@ Requires: Rust toolchain, Inno Setup 6 (`winget install JRSoftware.InnoSetup`).
 - Task Scheduler: `schtasks /change` on an S4U task prompts for a password and hangs on hidden consoles — use COM `RegisterTaskDefinition` (launcher `task.rs`) with an elevated `schtasks` fallback.
 - COM `LastRunTime` returns `1999-11-30` (not OLE zero) for never-run tasks on recent builds — treated as "never".
 - The self-hosted ARM64 runner has no resource compiler — CI embeds resources post-build via `embed-resources.ps1` (see `Embed resources` steps in both workflows). `HTTK_REQUIRE_RESOURCES=1` is NOT set in CI for that reason.
+- CI compiles with the native `stable-aarch64-pc-windows-msvc` host toolchain and `--target x86_64-pc-windows-msvc`; the release exe is under `launcher/target/x86_64-pc-windows-msvc/release/`.
 - The installer fetches `httk-launcher.exe.sha256` from the release at install time (CI-rebuilt exes have different hashes); the committed `$LauncherSha256` pin is only the fallback.
 - The exe is unsigned: SmartScreen will warn on the setup.exe and one-liner-downloaded binaries until a cert is added.

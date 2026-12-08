@@ -45,26 +45,14 @@ jobs:
     runs-on:
       group: Default
       labels: [self-hosted, Windows, ARM64, mac-server]
+    env:
+      BUILD_TARGET: x86_64-pc-windows-msvc
     defaults:
       run:
         working-directory: launcher
     steps:
       - uses: actions/checkout@v4
 
-      # Self-hosted Windows runners run the service as LocalSystem; Git Bash
-      # (C:\Program Files\Git\bin) is installed but not on the service PATH, so
-      # `shell: bash` steps like dtolnay/rust-toolchain fail with
-      # "bash: command not found". $GITHUB_PATH entries feed the runner's
-      # prepend-path list used to resolve step shells.
-      - name: Add Git Bash to PATH
-        shell: pwsh
-        run: |
-          $gitBin = Join-Path $env:ProgramFiles 'Git\bin'
-          if (Test-Path -LiteralPath (Join-Path $gitBin 'bash.exe') -PathType Leaf) {
-            Add-Content -LiteralPath $env:GITHUB_PATH -Value $gitBin
-          } else {
-            Write-Warning "Git Bash not found at $gitBin"
-          }
 
       # The fleet has no C++ toolchain — provision MSVC Build Tools so
       # windows-msvc targets can link (rustc locates them via vswhere).
@@ -74,7 +62,7 @@ jobs:
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $found = (Test-Path $vswhere) -and [bool](& $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          $found = (Test-Path $vswhere) -and [bool](& $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath)
           if ($found) { Write-Host 'MSVC Build Tools already installed'; exit 0 }
           Write-Host 'Downloading VS 2022 Build Tools bootstrapper...'
           $bt = Join-Path $env:TEMP 'vs_buildtools.exe'
@@ -86,27 +74,27 @@ jobs:
             } catch { Write-Warning "download attempt $i failed: $($_.Exception.Message)"; Start-Sleep 10 }
           }
           if (-not $ok) { throw 'could not download vs_buildtools.exe' }
-          & $bt --passive --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended | Out-Host
+          & $bt --passive --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.Tools.ARM64 --includeRecommended | Out-Host
           if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { throw "vs_buildtools exit $LASTEXITCODE" }
-          $found = [bool](& $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          $found = [bool](& $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath)
           if (-not $found) { throw 'Build Tools install did not register VCTools' }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-x86_64-pc-windows-msvc
-          components: rustfmt, clippy
+      - name: Ensure Rust toolchain
+        shell: pwsh
+        run: |
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\scripts\ensure-rust-toolchain.ps1') -Target $env:BUILD_TARGET -Components rustfmt, clippy
 
       - name: cargo fmt --check
         run: cargo fmt --check
 
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --target $env:BUILD_TARGET -- -D warnings
 
       - name: cargo test
-        run: cargo test
+        run: cargo test --target $env:BUILD_TARGET
 
       - name: cargo build --release
-        run: cargo build --release
+        run: cargo build --release --target $env:BUILD_TARGET
 
       # ARM64 runners have no rc.exe/windres — inject icon + manifest +
       # version info post-build via Win32 BeginUpdateResource instead.
@@ -115,8 +103,8 @@ jobs:
         run: |
           $ver = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([0-9.]+)"').Groups[1].Value
           if (($ver -split '\.').Count -eq 3) { $ver = "$ver.0" }
-          ./embed-resources.ps1 -ExePath target/release/httk-launcher.exe -IcoPath assets/httk.ico -ManifestPath app.manifest -Version $ver
-          $exe = Resolve-Path target/release/httk-launcher.exe
+          ./embed-resources.ps1 -ExePath "target/$env:BUILD_TARGET/release/httk-launcher.exe" -IcoPath assets/httk.ico -ManifestPath app.manifest -Version $ver
+          $exe = Resolve-Path "target/$env:BUILD_TARGET/release/httk-launcher.exe"
           if ((Get-Item $exe).VersionInfo.FileVersion -ne $ver) { throw "version info missing after embed" }
           Add-Type -AssemblyName System.Drawing
           $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
