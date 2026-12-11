@@ -72,14 +72,14 @@ Status values: `Updated`, `Current`, `Repaired`, `RebootRequired`, `Blocked`, `E
 | `HttkUpdater.psm1` | Core module: release discovery, download, extraction, backup/verify, install. |
 | `HttkLauncher.ps1` | Fallback desktop launcher (PowerShell/WinForms) used when the native exe isn't available. |
 | `launcher/` | Native launcher: Rust + Slint source, unit tests, app manifest and icon. |
-| `Test-HttkUpdater.ps1` | Offline test suite (26 cases) — no HTTK install or network needed. |
+| `Test-HttkUpdater.ps1` | Offline test suite (27 cases) — no HTTK install or network needed. |
 
 ## Development
 
 Requirements: Windows 10/11, PowerShell 5.1+. No dependencies beyond a hash-pinned 7-Zip the installer fetches itself.
 
 ```powershell
-# Run the offline test suite (26 cases, self-contained temp dirs)
+# Run the offline test suite (27 cases, self-contained temp dirs)
 .\Test-HttkUpdater.ps1
 ```
 

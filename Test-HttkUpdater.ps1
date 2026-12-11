@@ -48,6 +48,32 @@ try {
     Test-Case 'XML release indicator' { $p = Join-Path $root 'version.config'; [IO.File]::WriteAllText($p,'<configuration><appSettings><add key="VERSION" value="5.8.4"/></appSettings></configuration>'); $c=$config.Clone(); $c.ReleaseIndicatorPath=$p; if ((Get-HttkInstalledVersion $c).ToString() -ne '5.8.4') { throw 'Wrong version' }; [IO.File]::WriteAllText($p,'<!DOCTYPE x [<!ENTITY x SYSTEM "file:///nonexistent">]><configuration/>'); Expect-Throw { Get-HttkInstalledVersion $c } }
     Test-Case 'auto-update version state parsing' { $c = Copy-UniqueConfig $config; $dir = Join-Path $c.InstallDirectory 'AutoUpdate'; [IO.Directory]::CreateDirectory($dir) | Out-Null; $p = Join-Path $dir 'AppSchedulerCf.xml'; [IO.File]::WriteAllText($p,'<AppSchedule><Task><AppVersion>5.8.4</AppVersion></Task></AppSchedule>'); $s = Get-HttkAutoUpdateVersionState $c; if (-not $s.Exists -or $s.Version.ToString() -ne '5.8.4') { throw 'Wrong auto-update version' }; [IO.File]::WriteAllText($p,'<AppSchedule><Task><AppVersion></AppVersion></Task></AppSchedule>'); $s = Get-HttkAutoUpdateVersionState $c; if (-not $s.Exists -or $null -ne $s.Version) { throw 'Empty auto-update version not represented' }; [IO.File]::WriteAllText($p,'<AppSchedule><Task><AppVersion>bad</AppVersion></Task></AppSchedule>'); Expect-Throw { Get-HttkAutoUpdateVersionState $c }; [IO.File]::WriteAllText($p,'<!DOCTYPE x [<!ENTITY x SYSTEM "file:///nonexistent">]><AppSchedule/>'); Expect-Throw { Get-HttkAutoUpdateVersionState $c } }
     Test-Case 'auto-update version synchronization' { $c = Copy-UniqueConfig $config; $dir = Join-Path $c.InstallDirectory 'AutoUpdate'; [IO.Directory]::CreateDirectory($dir) | Out-Null; $p = Join-Path $dir 'AppSchedulerCf.xml'; $xml = "<?xml version=`"1.0`" encoding=`"utf-8`"?><AppSchedule><Task><Proxy>secret</Proxy><AppVersion>5.8.4</AppVersion></Task></AppSchedule>"; [IO.File]::WriteAllText($p,$xml); $s = Sync-HttkAutoUpdateVersion -Config $c -ExpectedVersion ([version]'5.8.6'); if ($s.Version.ToString() -ne '5.8.6') { throw 'Version not synchronized' }; $text = [IO.File]::ReadAllText($p); if (-not $text.Contains('<Proxy>secret</Proxy>') -or -not $text.Contains('<AppVersion>5.8.6</AppVersion>')) { throw 'XML not preserved' }; $bytes = [IO.File]::ReadAllBytes($p); if ($bytes[0] -eq 0xEF) { throw 'UTF-8 BOM added' }; [IO.File]::WriteAllText($p,$xml,(New-Object Text.UTF8Encoding($true))); $s = Sync-HttkAutoUpdateVersion -Config $c -ExpectedVersion ([version]'5.8.6'); $bytes = [IO.File]::ReadAllBytes($p); if (-not ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)) { throw 'UTF-8 BOM lost' } }
+    Test-Case 'auto-update synchronization rollback preserves original' {
+        & (Get-Module HttkUpdater) {
+            function script:Get-HttkAutoUpdateVersionState {
+                param([hashtable]$Config)
+                $global:HttkSyncStateCalls += 1
+                $path = Join-Path $Config.InstallDirectory 'AutoUpdate\AppSchedulerCf.xml'
+                if ($global:HttkSyncStateCalls -eq 1) { return [pscustomobject]@{ Path=$path; Exists=$true; Version=[version]'1.0.0'; RawValue='1.0.0' } }
+                return [pscustomobject]@{ Path=$path; Exists=$true; Version=[version]'9.9.9'; RawValue='9.9.9' }
+            }
+        }
+        try {
+            $c = Copy-UniqueConfig $config
+            $dir = Join-Path $c.InstallDirectory 'AutoUpdate'
+            [IO.Directory]::CreateDirectory($dir) | Out-Null
+            $p = Join-Path $dir 'AppSchedulerCf.xml'
+            $xml = '<AppSchedule><Task><Proxy>secret</Proxy><AppVersion>1.0.0</AppVersion></Task></AppSchedule>'
+            [IO.File]::WriteAllText($p,$xml)
+            $originalBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($p))
+            $global:HttkSyncStateCalls = 0
+            Expect-Throw { Sync-HttkAutoUpdateVersion -Config $c -ExpectedVersion ([version]'2.0.0') }
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($p)) -ne $originalBase64) { throw 'Original XML not restored' }
+        } finally {
+            Import-Module (Join-Path $PSScriptRoot 'HttkUpdater.psm1') -Force
+            Remove-Variable HttkSyncStateCalls -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
     Test-Case 'valid configuration' { Assert-HttkConfig $config }
     Test-Case 'overlapping directories rejected' { $c = $config.Clone(); $c.WorkDirectory = Join-Path $c.InstallDirectory 'work'; Expect-Throw { Assert-HttkConfig $c } }
     Test-Case 'external data rejected' { $c = $config.Clone(); $c.DataPaths = @($root); Expect-Throw { Assert-HttkConfig $c } }

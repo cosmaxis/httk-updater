@@ -221,6 +221,7 @@ function Sync-HttkAutoUpdateVersion {
     $temp = Join-Path ([IO.Path]::GetDirectoryName($state.Path)) ('AppSchedulerCf.xml.' + [guid]::NewGuid().ToString('N') + '.tmp')
     $originalBytes = [IO.File]::ReadAllBytes($state.Path)
     $copied = $false
+    $newBase64 = $null
     try {
         try {
             $settings = New-Object System.Xml.XmlWriterSettings
@@ -229,6 +230,7 @@ function Sync-HttkAutoUpdateVersion {
             $settings.Indent = $false
             $writer = [System.Xml.XmlWriter]::Create($temp,$settings)
             try { $xml.Save($writer) } finally { $writer.Dispose() }
+            $newBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($temp))
             [IO.File]::Copy($temp,$state.Path,$true)
             $copied = $true
         } finally {
@@ -238,7 +240,12 @@ function Sync-HttkAutoUpdateVersion {
         if ($null -eq $updated.Version -or $updated.Version -ne $ExpectedVersion) { throw 'Auto-update version verification failed after synchronization' }
         return $updated
     } catch {
-        if ($copied) { try { [IO.File]::WriteAllBytes($state.Path,$originalBytes) } catch {} }
+        if ($copied) {
+            try {
+                $currentBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($state.Path))
+                if ($null -ne $newBase64 -and $currentBase64 -eq $newBase64) { [IO.File]::WriteAllBytes($state.Path,$originalBytes) }
+            } catch {}
+        }
         throw
     }
 }
