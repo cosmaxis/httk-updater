@@ -6,7 +6,7 @@ export struct StatusData {
     task_text: string,
     lastrun_text: string,
     result_text: string,
-    result_is_error: bool,
+    result_kind: int, // 0 normal, 1 warning, 2 error
     subtitle_text: string,
     pill_text: string,
     pill_kind: int, // 0 grey, 1 green, 2 warn, 3 red
@@ -646,7 +646,7 @@ export component AppWindow inherits Window {
             width: 352px;
             height: 36px;
             text: root.st.result_text;
-            color: root.st.result_is_error ? #FF453A : #F5F5F7;
+            color: root.st.result_kind == 2 ? #FF453A : root.st.result_kind == 1 ? #FFD60A : #F5F5F7;
             font-size: 10pt;
             wrap: word-wrap;
             overflow: elide;
