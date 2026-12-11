@@ -46,14 +46,14 @@ A **native Rust + Slint** desktop app — ~10 MB single exe, ~175 ms cold start,
 
 Each run (`Invoke-HttkUpdate.ps1`):
 
-1. Verifies HTTK is not running and reads the installed version from `HTKK.exe.config`.
-2. Scrapes the official page for the newest unambiguous release row and HTTPS download link.
+1. Reads the installed version from `HTKK.exe.config` and the user-visible version metadata from `AutoUpdate\AppSchedulerCf.xml`, then scrapes the official page for the newest unambiguous release row and HTTPS download link.
+2. If no update or metadata repair is needed, reports `Current` without requiring HTTK to be closed. If work is needed but HTTK or its updater is running, reports `Blocked` with the process names instead of a hard error.
 3. Downloads with byte limits, extracts with the pinned 7-Zip, and requires both `HTKK.msi` and `setup.exe` to carry a valid signature from the pinned publisher certificate.
 4. Backs up the whole install directory, restores it to a verification copy, and compares SHA-256 manifests — **before** touching the real install.
-5. Uninstalls the registered MSI and installs the new one; aborts safely on reboot-required or failure and reports the backup location.
-6. Writes `last-result.json` under `%ProgramData%\HttkUpdater` (shown by the launcher).
+5. Uninstalls the registered MSI and installs the new one; aborts safely on reboot-required or failure and reports the backup location when it actually exists.
+6. Synchronizes the auto-update metadata version with the verified installed release and writes `last-result.json` under `%ProgramData%\HttkUpdater` (shown by the launcher).
 
-Status values: `Updated`, `Current`, `RebootRequired`, `Error` (with stage + message).
+Status values: `Updated`, `Current`, `Repaired`, `RebootRequired`, `Blocked`, `Error` (with stage + message). `Blocked` is an actionable non-error outcome and `Repaired` means stale metadata was corrected; the launcher presents them without confusing them with red failures.
 
 ## Safety properties
 
@@ -61,7 +61,7 @@ Status values: `Updated`, `Current`, `RebootRequired`, `Error` (with stage + mes
 - **Publisher authenticity** — Authenticode + pinned certificate thumbprint on both installers.
 - **Archive safety** — path/link validation, entry count and size limits, trusted-extractor-only extraction.
 - **Failure-safe ordering** — backup and restore-verification complete before the real install is touched; a failed download never reaches the uninstall step.
-- **Concurrency** — updates blocked while HTTK or its updater runs; a global mutex prevents concurrent runs.
+- **Concurrency** — updates are postponed while HTTK or its updater runs; a global mutex prevents concurrent runs.
 
 ## Files
 
@@ -72,14 +72,14 @@ Status values: `Updated`, `Current`, `RebootRequired`, `Error` (with stage + mes
 | `HttkUpdater.psm1` | Core module: release discovery, download, extraction, backup/verify, install. |
 | `HttkLauncher.ps1` | Fallback desktop launcher (PowerShell/WinForms) used when the native exe isn't available. |
 | `launcher/` | Native launcher: Rust + Slint source, unit tests, app manifest and icon. |
-| `Test-HttkUpdater.ps1` | Offline test suite (20 cases) — no HTTK install or network needed. |
+| `Test-HttkUpdater.ps1` | Offline test suite (26 cases) — no HTTK install or network needed. |
 
 ## Development
 
 Requirements: Windows 10/11, PowerShell 5.1+. No dependencies beyond a hash-pinned 7-Zip the installer fetches itself.
 
 ```powershell
-# Run the offline test suite (20 cases, self-contained temp dirs)
+# Run the offline test suite (26 cases, self-contained temp dirs)
 .\Test-HttkUpdater.ps1
 ```
 

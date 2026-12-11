@@ -8,7 +8,9 @@ mod task;
 
 use i18n::{fmt, tr, Lang};
 use slint::SharedString;
-use status::{pill_state, Pill, StatusInfo, TaskLookup};
+use status::{
+    effective_version_mismatch, is_process_block, pill_state, Pill, StatusInfo, TaskLookup,
+};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -27,12 +29,37 @@ fn build_status_data(info: &StatusInfo, lang: Lang) -> StatusData {
         .as_ref()
         .map(|v| format!("v{v}"))
         .unwrap_or_else(|| tr(lang, "notFound").to_string());
-    let latest_text = info
+    let version_mismatch = effective_version_mismatch(info);
+    let latest_gt = match (
+        &info.installed_version,
+        info.result.as_ref().and_then(|r| r.latest_version.as_ref()),
+    ) {
+        (Some(inst), Some(latest)) => status::version_gt(latest, inst),
+        _ => false,
+    };
+    let mut latest_text = info
         .result
         .as_ref()
         .and_then(|r| r.latest_version.as_ref())
         .map(|v| fmt(lang, "latest", &[v]))
         .unwrap_or_default();
+    if version_mismatch {
+        let detail = info
+            .user_visible_version
+            .as_ref()
+            .or_else(|| {
+                info.result
+                    .as_ref()
+                    .and_then(|r| r.user_visible_version.as_ref())
+            })
+            .map(|v| fmt(lang, "appReports", &[v]))
+            .unwrap_or_else(|| tr(lang, "versionMismatch").to_string());
+        if latest_text.is_empty() {
+            latest_text = detail;
+        } else {
+            latest_text = format!("{latest_text} · {detail}");
+        }
+    }
     let task_text = match &info.task {
         TaskLookup::Error(e) => {
             if e.contains("0x80070005") {
@@ -62,23 +89,47 @@ fn build_status_data(info: &StatusInfo, lang: Lang) -> StatusData {
         }
         _ => tr(lang, "never").to_string(),
     };
-    let (result_text, result_is_error) = match &info.result {
+    let (result_text, result_kind) = match &info.result {
         Some(r) => {
-            let name = i18n::result_status_name(lang, &r.status);
-            if let Some(e) = &r.error {
-                (format!("{name} - {e}"), true)
+            let process_blocked = is_process_block(r);
+            let name = if process_blocked {
+                tr(lang, "resBlocked").to_string()
             } else {
-                let mut s = name;
-                if let Some(m) = r.modified {
-                    let rel = i18n::relative_hint(lang, m);
-                    if !rel.is_empty() {
-                        s = format!("{s} · {rel}");
-                    }
+                i18n::result_status_name(lang, &r.status)
+            };
+            let mut s = name;
+            let mut kind = 0;
+            if process_blocked {
+                let processes = if !r.blocked_processes.is_empty() {
+                    r.blocked_processes.join(", ")
+                } else {
+                    r.error
+                        .as_deref()
+                        .and_then(|e| e.strip_prefix("Application process running:"))
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or("HTKK")
+                        .to_string()
+                };
+                s = format!("{s} - {}", fmt(lang, "closeThenRetry", &[&processes]));
+                if latest_gt || version_mismatch {
+                    kind = 1;
                 }
-                (s, false)
+            } else if let Some(e) = &r.error {
+                s = format!("{s} - {e}");
+                kind = 2;
+            } else if version_mismatch {
+                kind = 1;
             }
+            if let Some(m) = r.modified {
+                let rel = i18n::relative_hint(lang, m);
+                if !rel.is_empty() {
+                    s = format!("{s} · {rel}");
+                }
+            }
+            (s, kind)
         }
-        None => (tr(lang, "noRuns").to_string(), false),
+        None => (tr(lang, "noRuns").to_string(), 0),
     };
     let pill = pill_state(info);
     let (pill_kind, pill_text) = match pill {
@@ -86,6 +137,8 @@ fn build_status_data(info: &StatusInfo, lang: Lang) -> StatusData {
         Pill::Good => (1, tr(lang, "pillGood").to_string()),
         Pill::Updating => (2, tr(lang, "pillUpdating").to_string()),
         Pill::Ready => (2, tr(lang, "pillReady").to_string()),
+        Pill::Blocked => (2, tr(lang, "pillBlocked").to_string()),
+        Pill::Mismatch => (2, tr(lang, "pillMismatch").to_string()),
         Pill::Error => (3, tr(lang, "pillError").to_string()),
     };
     StatusData {
@@ -94,11 +147,129 @@ fn build_status_data(info: &StatusInfo, lang: Lang) -> StatusData {
         task_text: task_text.into(),
         lastrun_text: lastrun_text.into(),
         result_text: result_text.into(),
-        result_is_error,
+        result_kind,
         subtitle_text: fmt(lang, "subtitle", &[&time]).into(),
         pill_text: pill_text.into(),
         pill_kind,
         task_time: time.into(),
+    }
+}
+
+#[cfg(test)]
+mod status_data_tests {
+    use super::*;
+    use status::SavedResult;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn blocked_result_is_warning_with_age() {
+        let modified = SystemTime::now() - Duration::from_secs(7_200);
+        let info = StatusInfo {
+            installed_version: Some("1.0.0".into()),
+            result: Some(SavedResult {
+                status: "Blocked".into(),
+                latest_version: Some("2.0.0".into()),
+                blocked_processes: vec!["HTKK".into()],
+                modified: Some(modified),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let data = build_status_data(&info, Lang::En);
+        assert_eq!(data.result_kind, 1);
+        assert!(data
+            .result_text
+            .as_str()
+            .contains("Blocked - close HTKK, then retry"));
+        assert!(data.result_text.as_str().contains("2 hours ago"));
+        assert_eq!(data.pill_kind, 2);
+        assert_eq!(data.pill_text.as_str(), "Close HTTK");
+    }
+
+    #[test]
+    fn legacy_processcheck_error_is_friendly_warning() {
+        let modified = SystemTime::now() - Duration::from_secs(7_200);
+        let info = StatusInfo {
+            installed_version: Some("1.0.0".into()),
+            result: Some(SavedResult {
+                status: "Error".into(),
+                stage: Some("ProcessCheck".into()),
+                error: Some("Application process running: HTKK".into()),
+                latest_version: Some("2.0.0".into()),
+                modified: Some(modified),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let data = build_status_data(&info, Lang::En);
+        assert_eq!(data.result_kind, 1);
+        assert!(data
+            .result_text
+            .as_str()
+            .contains("Blocked - close HTKK, then retry"));
+        assert!(!data
+            .result_text
+            .as_str()
+            .contains("Application process running:"));
+        assert_eq!(data.pill_text.as_str(), "Close HTTK");
+    }
+
+    #[test]
+    fn resolved_blocked_result_is_not_a_warning() {
+        let info = StatusInfo {
+            installed_version: Some("2.0.0".into()),
+            result: Some(SavedResult {
+                status: "Blocked".into(),
+                latest_version: Some("2.0.0".into()),
+                blocked_processes: vec!["HTKK".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let data = build_status_data(&info, Lang::En);
+        assert_eq!(data.result_kind, 0);
+        assert_eq!(data.pill_kind, 1);
+    }
+
+    #[test]
+    fn error_result_is_red_and_still_has_age() {
+        let modified = SystemTime::now() - Duration::from_secs(7_200);
+        let info = StatusInfo {
+            installed_version: Some("1.0.0".into()),
+            result: Some(SavedResult {
+                status: "Error".into(),
+                error: Some("boom".into()),
+                modified: Some(modified),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let data = build_status_data(&info, Lang::En);
+        assert_eq!(data.result_kind, 2);
+        assert!(data.result_text.as_str().contains("Error - boom"));
+        assert!(data.result_text.as_str().contains("2 hours ago"));
+        assert_eq!(data.pill_kind, 3);
+    }
+
+    #[test]
+    fn version_mismatch_is_visible_in_hero() {
+        let info = StatusInfo {
+            installed_version: Some("5.8.6".into()),
+            user_visible_seen: true,
+            user_visible_version: Some("5.8.4".into()),
+            version_mismatch: true,
+            result: Some(SavedResult {
+                status: "Current".into(),
+                latest_version: Some("5.8.6".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let data = build_status_data(&info, Lang::En);
+        assert!(data.latest_text.as_str().contains("Latest release: v5.8.6"));
+        assert!(data.latest_text.as_str().contains("HTTK reports v5.8.4"));
+        assert_eq!(data.pill_kind, 2);
+        assert_eq!(data.pill_text.as_str(), "Repair needed");
     }
 }
 

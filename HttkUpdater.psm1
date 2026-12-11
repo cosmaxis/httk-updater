@@ -165,15 +165,22 @@ function Backup-HttkInstallation {
     return [pscustomobject]@{ Backup=$Config.BackupDirectory; RestoreVerification=$Config.RestoreVerificationDirectory; Manifest=$manifestPath }
 }
 
+function Read-HttkXmlDocument {
+    param([Parameter(Mandatory=$true)][string]$Path,[switch]$PreserveWhitespace)
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.XmlResolver = $null
+    if ($PreserveWhitespace) { $xml.PreserveWhitespace = $true }
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $reader = [System.Xml.XmlReader]::Create($Path,$settings)
+    try { $xml.Load($reader) } finally { $reader.Dispose() }
+    return $xml
+}
+
 function Get-HttkInstalledVersion {
     param([hashtable]$Config)
     if (-not (Test-Path -LiteralPath $Config.ReleaseIndicatorPath -PathType Leaf)) { throw 'Release indicator missing' }
-    $xml = New-Object System.Xml.XmlDocument
-    $xml.XmlResolver = $null
-    $settings = New-Object System.Xml.XmlReaderSettings
-    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
-    $reader = [System.Xml.XmlReader]::Create($Config.ReleaseIndicatorPath,$settings)
-    try { $xml.Load($reader) } finally { $reader.Dispose() }
+    $xml = Read-HttkXmlDocument -Path $Config.ReleaseIndicatorPath
     $nodes = @($xml.SelectNodes('/configuration/appSettings/add[@key="VERSION"]'))
     if ($nodes.Count -ne 1) { throw 'Release version missing or ambiguous' }
     $version = $null
@@ -181,9 +188,72 @@ function Get-HttkInstalledVersion {
     return $version
 }
 
+function Get-HttkAutoUpdateVersionState {
+    param([hashtable]$Config)
+    $path = Join-Path $Config.InstallDirectory 'AutoUpdate\AppSchedulerCf.xml'
+    $state = [pscustomobject]@{ Path=$path; Exists=$false; Version=$null; RawValue='' }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $state }
+    $autoDir = Get-Item -LiteralPath ([IO.Path]::GetDirectoryName($path)) -Force
+    $file = Get-Item -LiteralPath $path -Force
+    if (($autoDir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Auto-update metadata reparse point prohibited' }
+    $state.Exists = $true
+    $xml = Read-HttkXmlDocument -Path $path
+    $nodes = @($xml.SelectNodes('/AppSchedule/Task/AppVersion'))
+    if ($nodes.Count -ne 1) { throw 'Auto-update version missing or ambiguous' }
+    $raw = $nodes[0].InnerText.Trim()
+    $state.RawValue = $raw
+    if ($raw.Length -eq 0) { return $state }
+    $version = $null
+    if (-not [version]::TryParse($raw,[ref]$version) -or $version.Build -lt 0) { throw 'Invalid auto-update version' }
+    $state.Version = $version
+    return $state
+}
+
+function Sync-HttkAutoUpdateVersion {
+    param([hashtable]$Config,[Parameter(Mandatory=$true)][version]$ExpectedVersion)
+    $state = Get-HttkAutoUpdateVersionState -Config $Config
+    if (-not $state.Exists) { return $state }
+    if ($null -ne $state.Version -and $state.Version -eq $ExpectedVersion) { return $state }
+    $xml = Read-HttkXmlDocument -Path $state.Path -PreserveWhitespace
+    $nodes = @($xml.SelectNodes('/AppSchedule/Task/AppVersion'))
+    if ($nodes.Count -ne 1) { throw 'Auto-update version missing or ambiguous' }
+    $nodes[0].InnerText = $ExpectedVersion.ToString()
+    $temp = Join-Path ([IO.Path]::GetDirectoryName($state.Path)) ('AppSchedulerCf.xml.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $originalBytes = [IO.File]::ReadAllBytes($state.Path)
+    $copied = $false
+    try {
+        try {
+            $settings = New-Object System.Xml.XmlWriterSettings
+            $hasUtf8Bom = $originalBytes.Length -ge 3 -and $originalBytes[0] -eq 0xEF -and $originalBytes[1] -eq 0xBB -and $originalBytes[2] -eq 0xBF
+            $settings.Encoding = New-Object Text.UTF8Encoding($hasUtf8Bom)
+            $settings.Indent = $false
+            $writer = [System.Xml.XmlWriter]::Create($temp,$settings)
+            try { $xml.Save($writer) } finally { $writer.Dispose() }
+            [IO.File]::Copy($temp,$state.Path,$true)
+            $copied = $true
+        } finally {
+            if (Test-Path -LiteralPath $temp -PathType Leaf) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+        }
+        $updated = Get-HttkAutoUpdateVersionState -Config $Config
+        if ($null -eq $updated.Version -or $updated.Version -ne $ExpectedVersion) { throw 'Auto-update version verification failed after synchronization' }
+        return $updated
+    } catch {
+        if ($copied) { try { [IO.File]::WriteAllBytes($state.Path,$originalBytes) } catch {} }
+        throw
+    }
+}
+
+function Get-HttkRunningProcesses {
+    param([hashtable]$Config)
+    $running = @()
+    foreach ($name in $Config.ProcessNames) { if (@(Get-Process -Name $name -ErrorAction SilentlyContinue).Count -gt 0) { $running += [string]$name } }
+    return @($running | Select-Object -Unique)
+}
+
 function Assert-HttkNotRunning {
     param([hashtable]$Config)
-    foreach ($name in $Config.ProcessNames) { if (@(Get-Process -Name $name -ErrorAction SilentlyContinue).Count -gt 0) { throw "Application process running: $name" } }
+    $running = @(Get-HttkRunningProcesses -Config $Config)
+    if ($running.Count -gt 0) { throw "Application process running: $($running[0])" }
 }
 
 function Assert-HttkSignatures {
@@ -203,21 +273,79 @@ function Assert-HttkElevation {
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator elevation is required' }
 }
 
+function Test-HttkAutoUpdateMismatch {
+    param([object]$AutoUpdateState,[object]$InstalledVersion)
+    if ($null -eq $AutoUpdateState -or $null -eq $InstalledVersion -or -not $AutoUpdateState.Exists) { return $false }
+    if ($null -eq $AutoUpdateState.Version) { return $true }
+    return $AutoUpdateState.Version -ne $InstalledVersion
+}
+
+function New-HttkUpdateResult {
+    param(
+        [Parameter(Mandatory=$true)][string]$Status,
+        [string]$Stage,
+        [string]$ErrorMessage,
+        [hashtable]$Config,
+        [object]$InstalledVersion,
+        [object]$LatestVersion,
+        [object]$AutoUpdateState,
+        [object]$Backup,
+        [string]$Log,
+        [bool]$RebootRequired=$false,
+        [bool]$InstallerValidated=$false,
+        [object[]]$BlockedProcesses=@()
+    )
+    $result = [ordered]@{ Status=$Status }
+    if (-not [string]::IsNullOrWhiteSpace($Stage)) { $result['Stage'] = $Stage }
+    if (-not [string]::IsNullOrWhiteSpace($ErrorMessage)) { $result['Error'] = $ErrorMessage }
+    if ($null -ne $InstalledVersion) { $result['InstalledVersion'] = $InstalledVersion.ToString() }
+    if ($null -ne $LatestVersion) { $result['LatestVersion'] = $LatestVersion.ToString() }
+    if ($null -ne $AutoUpdateState) {
+        $userVisible = ''
+        if ($null -ne $AutoUpdateState.Version) { $userVisible = $AutoUpdateState.Version.ToString() }
+        $result['UserVisibleVersion'] = $userVisible
+        $result['VersionMismatch'] = Test-HttkAutoUpdateMismatch -AutoUpdateState $AutoUpdateState -InstalledVersion $InstalledVersion
+    }
+    if (@($BlockedProcesses).Count -gt 0) { $result['BlockedProcesses'] = @($BlockedProcesses) }
+    if ($PSBoundParameters.ContainsKey('Backup') -and $null -ne $Backup) { $result['Backup'] = $Backup }
+    elseif ($null -ne $Config -and -not [string]::IsNullOrWhiteSpace([string]$Config.BackupDirectory) -and (Test-Path -LiteralPath $Config.BackupDirectory)) { $result['Backup'] = $Config.BackupDirectory }
+    if ($null -ne $Config -and -not [string]::IsNullOrWhiteSpace([string]$Config.WorkDirectory) -and (Test-Path -LiteralPath $Config.WorkDirectory)) { $result['Work'] = $Config.WorkDirectory }
+    if (-not [string]::IsNullOrWhiteSpace($Log)) { $result['Log'] = $Log }
+    $result['RebootRequired'] = $RebootRequired
+    $result['InstallerValidated'] = $InstallerValidated
+    return [pscustomobject]$result
+}
+
 function Invoke-HttkUpdate {
     [CmdletBinding()]
     param([Parameter(Mandatory=$true)][hashtable]$Config)
     $mutex = $null; $locked = $false; $stage = 'Configuration'
+    $installed = $null; $release = $null; $autoUpdateState = $null; $backup = $null; $log = $null
     try {
         Assert-HttkConfig $Config
         Add-Type -AssemblyName System.Net.Http
         $mutex = New-Object System.Threading.Mutex($false,'Global\HttkUpdater')
         try { $locked = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
         if (-not $locked) { throw 'Another updater is running' }
-        $stage = 'ProcessCheck'; Assert-HttkNotRunning $Config
         $stage = 'InstalledVersion'; $installed = Get-HttkInstalledVersion $Config
+        $stage = 'AutoUpdateVersion'; $autoUpdateState = Get-HttkAutoUpdateVersionState -Config $Config
         $stage = 'Discovery'; $release = Get-HttkRelease $Config
-        if ($installed -ge $release.Version) { return [pscustomobject]@{ Status='Current'; InstalledVersion=$installed.ToString(); LatestVersion=$release.Version.ToString(); InstallerValidated=$false } }
+        $needsInstall = $installed -lt $release.Version
+        $needsRepair = Test-HttkAutoUpdateMismatch -AutoUpdateState $autoUpdateState -InstalledVersion $installed
+        if (-not $needsInstall -and -not $needsRepair) {
+            return New-HttkUpdateResult -Status 'Current' -Config $Config -InstalledVersion $installed -LatestVersion $release.Version -AutoUpdateState $autoUpdateState
+        }
+        $stage = 'ProcessCheck'
+        $running = @(Get-HttkRunningProcesses -Config $Config)
+        if ($running.Count -gt 0) {
+            return New-HttkUpdateResult -Status 'Blocked' -Stage $stage -Config $Config -InstalledVersion $installed -LatestVersion $release.Version -AutoUpdateState $autoUpdateState -BlockedProcesses $running
+        }
         $stage = 'Elevation'; Assert-HttkElevation
+        if (-not $needsInstall) {
+            $stage = 'AutoUpdateVersion'
+            $autoUpdateState = Sync-HttkAutoUpdateVersion -Config $Config -ExpectedVersion $installed
+            return New-HttkUpdateResult -Status 'Repaired' -Config $Config -InstalledVersion $installed -LatestVersion $release.Version -AutoUpdateState $autoUpdateState
+        }
         $stage = 'Download'
         if (Test-Path -LiteralPath $Config.WorkDirectory) { throw 'WorkDirectory must not already exist' }
         [IO.Directory]::CreateDirectory($Config.WorkDirectory) | Out-Null
@@ -237,12 +365,21 @@ function Invoke-HttkUpdate {
         $log = Join-Path $Config.WorkDirectory 'msiexec.log'
         $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\msiexec.exe') -ArgumentList @('/i',('"'+$msi+'"'),'/qn','/norestart','/l*v',('"'+$log+'"')) -Wait -PassThru
         if ($process.ExitCode -ne 0 -and $process.ExitCode -ne 3010) { throw "MSI failed with exit code $($process.ExitCode); backup: $($backup.Backup); log: $log" }
-        if ($process.ExitCode -eq 3010) { return [pscustomobject]@{ Status='RebootRequired'; InstalledVersion=$null; LatestVersion=$release.Version.ToString(); Backup=$backup; Log=$log; RebootRequired=$true; InstallerValidated=$false } }
+        if ($process.ExitCode -eq 3010) {
+            return New-HttkUpdateResult -Status 'RebootRequired' -Config $Config -LatestVersion $release.Version -AutoUpdateState $autoUpdateState -Backup $backup -Log $log -RebootRequired $true
+        }
         $stage = 'Verification'; $actual = Get-HttkInstalledVersion $Config
         if ($actual -ne $release.Version) { throw "Installed version $actual does not match expected $($release.Version); backup: $($backup.Backup); log: $log" }
-        return [pscustomobject]@{ Status='Updated'; InstalledVersion=$actual.ToString(); LatestVersion=$release.Version.ToString(); Backup=$backup; Log=$log; RebootRequired=($process.ExitCode -eq 3010); InstallerValidated=$true }
-    } catch { return [pscustomobject]@{ Status='Error'; Stage=$stage; Error=$_.Exception.Message; Backup=$Config.BackupDirectory; Work=$Config.WorkDirectory; InstallerValidated=$false } }
+        $installed = $actual
+        $stage = 'AutoUpdateVersion'; $autoUpdateState = Sync-HttkAutoUpdateVersion -Config $Config -ExpectedVersion $actual
+        if (Test-HttkAutoUpdateMismatch -AutoUpdateState $autoUpdateState -InstalledVersion $actual) { throw "Auto-update version does not match installed version $actual; backup: $($backup.Backup); log: $log" }
+        return New-HttkUpdateResult -Status 'Updated' -Config $Config -InstalledVersion $actual -LatestVersion $release.Version -AutoUpdateState $autoUpdateState -Backup $backup -Log $log -RebootRequired ($process.ExitCode -eq 3010) -InstallerValidated $true
+    } catch {
+        $latestVersion = $null
+        if ($null -ne $release) { $latestVersion = $release.Version }
+        return New-HttkUpdateResult -Status 'Error' -Stage $stage -ErrorMessage $_.Exception.Message -Config $Config -InstalledVersion $installed -LatestVersion $latestVersion -AutoUpdateState $autoUpdateState -Backup $backup -Log $log
+    }
     finally { if ($locked) { $mutex.ReleaseMutex() }; if ($null -ne $mutex) { $mutex.Dispose() } }
 }
 
-Export-ModuleMember -Function Assert-HttkConfig,Get-HttkRelease,Save-HttkDownload,Expand-HttkArchive,Get-HttkManifest,Compare-HttkManifest,Copy-HttkTree,Backup-HttkInstallation,Get-HttkInstalledVersion,Assert-HttkNotRunning,Assert-HttkSignatures,Assert-HttkElevation,Invoke-HttkUpdate
+Export-ModuleMember -Function Assert-HttkConfig,Get-HttkRelease,Save-HttkDownload,Expand-HttkArchive,Get-HttkManifest,Compare-HttkManifest,Copy-HttkTree,Backup-HttkInstallation,Get-HttkInstalledVersion,Get-HttkAutoUpdateVersionState,Sync-HttkAutoUpdateVersion,Get-HttkRunningProcesses,Assert-HttkNotRunning,Assert-HttkSignatures,Assert-HttkElevation,Invoke-HttkUpdate
