@@ -22,6 +22,27 @@ function Get-InstalledRelease([string]$Path) {
     if (-not [version]::TryParse($nodes[0].GetAttribute('value'),[ref]$version) -or $version.Build -lt 0) { throw 'Invalid HTTK release version.' }
     return $version.ToString()
 }
+function Get-AutoUpdateConfigPath([string]$ConfigPath) {
+    $projectDir = [IO.Path]::GetDirectoryName($ConfigPath)
+    $installDir = [IO.Path]::GetDirectoryName($projectDir)
+    return Join-Path $installDir 'AutoUpdate\AppSchedulerCf.xml'
+}
+function Get-AutoUpdateRelease([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.XmlResolver = $null
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $reader = [System.Xml.XmlReader]::Create($Path,$settings)
+    try { $xml.Load($reader) } finally { $reader.Dispose() }
+    $nodes = @($xml.SelectNodes('/AppSchedule/Task/AppVersion'))
+    if ($nodes.Count -ne 1) { throw 'HTTK auto-update version is missing or ambiguous.' }
+    $raw = $nodes[0].InnerText.Trim()
+    if ($raw.Length -eq 0) { return '' }
+    $version = $null
+    if (-not [version]::TryParse($raw,[ref]$version) -or $version.Build -lt 0) { throw 'Invalid HTTK auto-update version.' }
+    return $version.ToString()
+}
 function Get-UpdaterTasks {
     # Look up the daily task under its current name and the pre-1.2.0 name;
     # 'not found' is skipped per name, real errors still surface.
@@ -35,7 +56,19 @@ function Get-UpdaterTasks {
 }
 function Get-LauncherStatus([string]$ConfigPath,[string]$ResultPath) {
     $lines = New-Object 'System.Collections.Generic.List[string]'
-    try { $lines.Add("Installed HTTK release (live): $(Get-InstalledRelease $ConfigPath)") } catch { $lines.Add("Installed version unavailable: $($_.Exception.Message)") }
+    $installedVersion = $null
+    try { $installedVersion = Get-InstalledRelease $ConfigPath; $lines.Add("Installed HTTK release (live): $installedVersion") } catch { $lines.Add("Installed version unavailable: $($_.Exception.Message)") }
+    try {
+        $autoPath = Get-AutoUpdateConfigPath $ConfigPath
+        if ([IO.File]::Exists($autoPath)) {
+            $userVisible = Get-AutoUpdateRelease $autoPath
+            if ([string]::IsNullOrWhiteSpace($userVisible)) { $lines.Add('User-visible HTTK version: missing or empty (version mismatch)') }
+            else {
+                $lines.Add("User-visible HTTK version (live): $userVisible")
+                if ($installedVersion -and $userVisible -ne $installedVersion) { $lines.Add("Version mismatch: HTKK reports $userVisible but the release indicator is $installedVersion") }
+            }
+        }
+    } catch { $lines.Add("User-visible version unavailable: $($_.Exception.Message)") }
     try {
         $tasks = @(Get-UpdaterTasks)
         if ($tasks.Count -eq 0) { $lines.Add('Scheduled task: not found') }
@@ -59,9 +92,11 @@ function Get-LauncherStatus([string]$ConfigPath,[string]$ResultPath) {
             $result = [IO.File]::ReadAllText($ResultPath) | ConvertFrom-Json -ErrorAction Stop
             if ($null -eq $result -or -not $result.PSObject.Properties['Status'] -or [string]::IsNullOrWhiteSpace([string]$result.Status)) { throw 'Missing status in result.' }
             $lines.Add("Saved updater result (file modified $($file.LastWriteTime); may be stale or from another run): $($result.Status)")
-            foreach ($name in @('Stage','Error','InstalledVersion','LatestVersion')) {
+            foreach ($name in @('Stage','Error','InstalledVersion','LatestVersion','UserVisibleVersion')) {
                 if ($result.PSObject.Properties[$name] -and $null -ne $result.$name -and [string]$result.$name -ne '') { $lines.Add("${name}: $($result.$name)") }
             }
+            if ($result.PSObject.Properties['BlockedProcesses'] -and $null -ne $result.BlockedProcesses) { $lines.Add("BlockedProcesses: $(@($result.BlockedProcesses) -join ', ')") }
+            if ($result.PSObject.Properties['VersionMismatch'] -and [bool]$result.VersionMismatch) { $lines.Add('VersionMismatch: True') }
         }
     } catch { $lines.Add("Saved updater result unavailable or invalid: $($_.Exception.Message)") }
     return ($lines -join "`r`n")
@@ -95,6 +130,10 @@ function Get-LauncherInfo {
     $info = [ordered]@{
         InstalledVersion = $null
         VersionError     = $null
+        UserVisibleSeen  = $false
+        UserVisibleVersion = $null
+        UserVisibleError = $null
+        VersionMismatch  = $false
         TaskState        = 'Not found'
         TaskTime         = $null
         TaskError        = $null
@@ -104,9 +143,25 @@ function Get-LauncherInfo {
         Stage            = $null
         Error            = $null
         LatestVersion    = $null
+        ResultUserVisibleVersion = $null
+        ResultVersionMismatch = $false
+        BlockedProcesses = $null
         ResultAge        = $null
     }
     try { $info.InstalledVersion = Get-InstalledRelease $config } catch { $info.VersionError = $_.Exception.Message }
+    try {
+        $autoPath = Get-AutoUpdateConfigPath $config
+        if ([IO.File]::Exists($autoPath)) {
+            $info.UserVisibleSeen = $true
+            try {
+                $info.UserVisibleVersion = Get-AutoUpdateRelease $autoPath
+                if ($info.InstalledVersion) { $info.VersionMismatch = ($info.UserVisibleVersion -ne $info.InstalledVersion) }
+            } catch {
+                $info.UserVisibleError = $_.Exception.Message
+                if ($info.InstalledVersion) { $info.VersionMismatch = $true }
+            }
+        }
+    } catch {}
     try {
         $tasks = @(Get-UpdaterTasks)
         if ($tasks.Count -eq 1) {
@@ -128,6 +183,9 @@ function Get-LauncherInfo {
             $info.Stage = [string]$result.Stage
             $info.Error = [string]$result.Error
             $info.LatestVersion = [string]$result.LatestVersion
+            $info.ResultUserVisibleVersion = [string]$result.UserVisibleVersion
+            if ($result.PSObject.Properties['VersionMismatch']) { $info.ResultVersionMismatch = [bool]$result.VersionMismatch }
+            if ($result.PSObject.Properties['BlockedProcesses'] -and $null -ne $result.BlockedProcesses) { $info.BlockedProcesses = @($result.BlockedProcesses) -join ', ' }
             $info.ResultAge = (Get-Item -LiteralPath $resultPath).LastWriteTime
         }
     } catch {}
@@ -176,9 +234,15 @@ $L = @{
         saving       = 'Saving...'
         invalidTime  = 'Enter a valid time (HH:mm)'
         changeFail   = 'Could not change schedule: {0}'
+        closeThenRetry = 'close {0}, then retry'
+        appReports   = 'HTTK reports v{0}'
+        versionMismatch = 'HTTK reports a different version'
+        resBlocked   = 'Blocked'
         pillChecking = 'Checking'
         pillUpdating = 'Updating'
         pillReady    = 'Update ready'
+        pillBlocked  = 'Close HTTK'
+        pillMismatch = 'Repair needed'
         pillGood     = 'Up to date'
         pillError    = 'Error'
         pillUnknown  = 'Unknown'
@@ -210,9 +274,15 @@ $L = @{
         saving       = 'Đang lưu...'
         invalidTime  = 'Nhập giờ hợp lệ (HH:mm)'
         changeFail   = 'Không đổi được lịch: {0}'
+        closeThenRetry = 'đóng {0}, rồi thử lại'
+        appReports   = 'HTTK hiển thị v{0}'
+        versionMismatch = 'HTTK hiển thị phiên bản khác'
+        resBlocked   = 'Bị chặn'
         pillChecking = 'Đang kiểm tra'
         pillUpdating = 'Đang cập nhật'
         pillReady    = 'Có bản mới'
+        pillBlocked  = 'Đóng HTTK'
+        pillMismatch = 'Cần sửa'
         pillGood     = 'Mới nhất'
         pillError    = 'Lỗi'
         pillUnknown  = 'Không rõ'
@@ -782,18 +852,41 @@ $refresh = {
     } else {
         $vLatest.Text = ''
     }
+    $mismatchActive = if ($i.UserVisibleSeen -and $i.InstalledVersion) { $i.VersionMismatch } else { $i.ResultVersionMismatch }
+    if ($mismatchActive) {
+        $visibleVersion = $i.UserVisibleVersion
+        if ([string]::IsNullOrWhiteSpace($visibleVersion)) { $visibleVersion = $i.ResultUserVisibleVersion }
+        $mismatchDetail = if ([string]::IsNullOrWhiteSpace($visibleVersion)) { Str 'versionMismatch' } else { (Str 'appReports') -f $visibleVersion }
+        if ($vLatest.Text) { $vLatest.Text += ' · ' + $mismatchDetail } else { $vLatest.Text = $mismatchDetail }
+    }
+    $updateReady = $false
+    if ($i.InstalledVersion -and $i.LatestVersion) { try { $updateReady = ([version]$i.LatestVersion -gt [version]$i.InstalledVersion) } catch {} }
+    $processBlocked = ($i.Status -eq 'Blocked') -or ($i.Status -eq 'Error' -and $i.Stage -eq 'ProcessCheck' -and $i.Error -like 'Application process running:*')
+    $blockedActive = $processBlocked -and ($updateReady -or $mismatchActive)
     if ($i.TaskError) { $rowTask.Value.Text = (Str 'unavailable') -f $i.TaskError }
     elseif ($i.TaskState -eq 'Not found') { $rowTask.Value.Text = Str 'taskMissing' }
     else { $rowTask.Value.Text = (Str 'taskFmt') -f $i.TaskState, $timeFmt }
     if ($i.LastRun) { $rowRun.Value.Text = ([datetime]$i.LastRun).ToString('MMM d, yyyy HH:mm') }
     else { $rowRun.Value.Text = Str 'never' }
-    if ($i.Error) { $rowResult.Value.Text = "$($i.Status) - $($i.Error)"; $rowResult.Value.ForeColor = $bad }
-    elseif ($i.Status) { $rowResult.Value.Text = "$($i.Status)" + $(if ($i.ResultAge) { " at $((([datetime]$i.ResultAge)).ToString('MMM d HH:mm'))" } else { '' }); $rowResult.Value.ForeColor = $ink }
+    $ageText = ''
+    if ($i.ResultAge) { $ageText = " at $((([datetime]$i.ResultAge)).ToString('MMM d HH:mm'))" }
+    if ($processBlocked) {
+        $blocked = $i.BlockedProcesses
+        if ([string]::IsNullOrWhiteSpace($blocked) -and $i.Error -match '^Application process running:\s*(.+)$') { $blocked = $Matches[1].Trim() }
+        if ([string]::IsNullOrWhiteSpace($blocked)) { $blocked = 'HTKK' }
+        $closeText = (Str 'closeThenRetry') -f $blocked
+        $rowResult.Value.Text = "$(Str 'resBlocked') - $closeText$ageText"
+        $rowResult.Value.ForeColor = if ($blockedActive) { $warn } else { $ink }
+    }
+    elseif ($i.Error) { $rowResult.Value.Text = "$($i.Status) - $($i.Error)$ageText"; $rowResult.Value.ForeColor = $bad }
+    elseif ($i.Status) { $rowResult.Value.Text = "$($i.Status)$ageText"; $rowResult.Value.ForeColor = if ($mismatchActive) { $warn } else { $ink } }
     else { $rowResult.Value.Text = Str 'noRuns'; $rowResult.Value.ForeColor = $ink }
-    if ($i.Error) { $pill.Tag.Text = Str 'pillError'; $pill.Tag.Color = $bad }
+    if ($i.Error -and -not $processBlocked) { $pill.Tag.Text = Str 'pillError'; $pill.Tag.Color = $bad }
     elseif ($i.TaskState -eq 'Running') { $pill.Tag.Text = Str 'pillUpdating'; $pill.Tag.Color = $warn }
-    elseif ($i.InstalledVersion -and $i.LatestVersion -and ([version]$i.LatestVersion -gt [version]$i.InstalledVersion)) { $pill.Tag.Text = Str 'pillReady'; $pill.Tag.Color = $warn }
-    elseif ($i.Status -eq 'Current' -or $i.Status -eq 'Updated' -or $i.InstalledVersion) { $pill.Tag.Text = Str 'pillGood'; $pill.Tag.Color = $good }
+    elseif ($blockedActive) { $pill.Tag.Text = Str 'pillBlocked'; $pill.Tag.Color = $warn }
+    elseif ($mismatchActive) { $pill.Tag.Text = Str 'pillMismatch'; $pill.Tag.Color = $warn }
+    elseif ($updateReady) { $pill.Tag.Text = Str 'pillReady'; $pill.Tag.Color = $warn }
+    elseif ($i.Status -eq 'Current' -or $i.Status -eq 'Updated' -or $i.Status -eq 'Repaired' -or $i.InstalledVersion) { $pill.Tag.Text = Str 'pillGood'; $pill.Tag.Color = $good }
     else { $pill.Tag.Text = Str 'pillUnknown'; $pill.Tag.Color = $dim }
     $pill.Invalidate()
 }

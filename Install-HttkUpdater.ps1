@@ -218,6 +218,7 @@ if (-not $installDir) {
         if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) { throw "HTTK install failed (msiexec exit $($proc.ExitCode)); log: $log" }
         $installed = Get-HttkInstalledVersion $config
         if ($installed -ne $release.Version) { throw "Installed version $installed does not match expected $($release.Version)" }
+        if ($proc.ExitCode -ne 3010) { Sync-HttkAutoUpdateVersion -Config $config -ExpectedVersion $installed | Out-Null }
         Write-Step "HTTK $installed installed"
         if ($proc.ExitCode -eq 3010) { Write-Step 'Reboot required to finish HTTK install' }
     } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }

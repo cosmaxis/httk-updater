@@ -30,6 +30,9 @@ pub struct SavedResult {
     pub error: Option<String>,
     pub installed_version: Option<String>,
     pub latest_version: Option<String>,
+    pub user_visible_version: Option<String>,
+    pub version_mismatch: bool,
+    pub blocked_processes: Vec<String>,
     pub modified: Option<std::time::SystemTime>,
 }
 
@@ -37,6 +40,10 @@ pub struct SavedResult {
 pub struct StatusInfo {
     pub installed_version: Option<String>,
     pub version_error: Option<String>,
+    pub user_visible_seen: bool,
+    pub user_visible_version: Option<String>,
+    pub user_visible_error: Option<String>,
+    pub version_mismatch: bool,
     pub task: TaskLookup,
     pub result: Option<SavedResult>,
 }
@@ -46,6 +53,10 @@ impl Default for StatusInfo {
         Self {
             installed_version: None,
             version_error: None,
+            user_visible_seen: false,
+            user_visible_version: None,
+            user_visible_error: None,
+            version_mismatch: false,
             task: TaskLookup::NotFound,
             result: None,
         }
@@ -58,7 +69,35 @@ pub enum Pill {
     Good,
     Updating,
     Ready,
+    Blocked,
+    Mismatch,
     Error,
+}
+
+/// True for both the structured Blocked status and legacy pre-fix results that
+/// represented the initial process guard as an Error at ProcessCheck.
+pub fn is_process_block(result: &SavedResult) -> bool {
+    result.status == "Blocked"
+        || (result.status == "Error"
+            && result.stage.as_deref() == Some("ProcessCheck")
+            && result
+                .error
+                .as_deref()
+                .map(|e| e.starts_with("Application process running:"))
+                .unwrap_or(false))
+}
+
+/// Prefer live auto-update metadata when it can be compared with the installed
+/// version; otherwise use the mismatch flag recorded by the updater.
+pub fn effective_version_mismatch(info: &StatusInfo) -> bool {
+    if info.user_visible_seen && info.installed_version.is_some() {
+        info.version_mismatch
+    } else {
+        info.result
+            .as_ref()
+            .map(|r| r.version_mismatch)
+            .unwrap_or(false)
+    }
 }
 
 /// Pill-state logic, ported from the `$refresh` block of HttkLauncher.ps1.
@@ -74,7 +113,10 @@ pub fn pill_state(info: &StatusInfo) -> Pill {
         (Some(inst), Some(latest)) => version_gt(latest, inst),
         _ => false,
     };
-    if info
+    let process_blocked = info.result.as_ref().map(is_process_block).unwrap_or(false);
+    let version_mismatch = effective_version_mismatch(info);
+    let blocked_active = process_blocked && (latest_gt || version_mismatch);
+    let has_error = info
         .result
         .as_ref()
         .and_then(|r| r.error.as_ref())
@@ -84,17 +126,21 @@ pub fn pill_state(info: &StatusInfo) -> Pill {
             .result
             .as_ref()
             .map(|r| r.status == "Error")
-            .unwrap_or(false)
-    {
+            .unwrap_or(false);
+    if has_error && !process_blocked {
         Pill::Error
     } else if running {
         Pill::Updating
+    } else if blocked_active {
+        Pill::Blocked
+    } else if version_mismatch {
+        Pill::Mismatch
     } else if latest_gt {
         Pill::Ready
     } else if info
         .result
         .as_ref()
-        .map(|r| r.status == "Current" || r.status == "Updated")
+        .map(|r| matches!(r.status.as_str(), "Current" | "Updated" | "Repaired"))
         .unwrap_or(false)
         || info.installed_version.is_some()
     {
@@ -192,6 +238,45 @@ pub fn parse_installed_version(xml: &str) -> Result<String, String> {
     Ok(v.clone())
 }
 
+/// The optional `/AppSchedule/Task/AppVersion` value used by HTKK's own
+/// auto-update component. Empty is valid input but represents missing
+/// user-visible metadata; malformed XML, DOCTYPE, duplicate nodes, and invalid
+/// versions are rejected.
+pub fn parse_auto_update_version(xml: &str) -> Result<Option<String>, String> {
+    let xml = xml.trim_start_matches('\u{feff}');
+    if xml.to_ascii_lowercase().contains("<!doctype") {
+        return Err("DOCTYPE not allowed".into());
+    }
+    let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
+    let root = doc.root_element();
+    if !root.has_tag_name("AppSchedule") {
+        return Err("missing <AppSchedule> root".into());
+    }
+    let mut matches = Vec::new();
+    for task in root
+        .children()
+        .filter(|n| n.is_element() && n.has_tag_name("Task"))
+    {
+        for version in task
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("AppVersion"))
+        {
+            matches.push(version.text().unwrap_or("").trim().to_string());
+        }
+    }
+    if matches.len() != 1 {
+        return Err("HTTK auto-update version is missing or ambiguous.".into());
+    }
+    let v = &matches[0];
+    if v.is_empty() {
+        return Ok(None);
+    }
+    if parse_version(v).is_none() {
+        return Err("Invalid HTTK auto-update version.".into());
+    }
+    Ok(Some(v.clone()))
+}
+
 /// Parse %ProgramData%\HttkUpdater\last-result.json (written by ConvertTo-Json,
 /// may carry a UTF-8 BOM). Malformed or missing-Status => None, never panics.
 pub fn parse_last_result(
@@ -210,12 +295,28 @@ pub fn parse_last_result(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
     };
+    let get_bool = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+    let blocked_processes = v
+        .get("BlockedProcesses")
+        .and_then(|x| x.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
     Some(SavedResult {
         status,
         stage: get("Stage"),
         error: get("Error"),
         installed_version: get("InstalledVersion"),
         latest_version: get("LatestVersion"),
+        user_visible_version: get("UserVisibleVersion"),
+        version_mismatch: get_bool("VersionMismatch"),
+        blocked_processes,
         modified,
     })
 }
@@ -278,6 +379,30 @@ pub fn gather(task: TaskLookup) -> StatusInfo {
                 Err(e) => info.version_error = Some(e),
             },
             Err(e) => info.version_error = Some(e.to_string()),
+        }
+        let auto_cfg = dir.join(r"AutoUpdate\AppSchedulerCf.xml");
+        if auto_cfg.is_file() {
+            info.user_visible_seen = true;
+            match std::fs::read_to_string(&auto_cfg) {
+                Ok(xml) => match parse_auto_update_version(&xml) {
+                    Ok(user_version) => {
+                        info.version_mismatch = info
+                            .installed_version
+                            .as_ref()
+                            .map(|inst| user_version.as_ref() != Some(inst))
+                            .unwrap_or(false);
+                        info.user_visible_version = user_version;
+                    }
+                    Err(e) => {
+                        info.user_visible_error = Some(e);
+                        info.version_mismatch = info.installed_version.is_some();
+                    }
+                },
+                Err(e) => {
+                    info.user_visible_error = Some(e.to_string());
+                    info.version_mismatch = info.installed_version.is_some();
+                }
+            }
         }
     } else {
         info.version_error = Some("HTTK configuration not found.".into());
@@ -350,11 +475,54 @@ mod tests {
     }
 
     #[test]
+    fn auto_update_xml_ok_and_empty() {
+        let xml = r#"<AppSchedule><Task><AppVersion>5.8.5</AppVersion></Task></AppSchedule>"#;
+        assert_eq!(
+            parse_auto_update_version(xml).unwrap(),
+            Some("5.8.5".into())
+        );
+        let empty = r#"<AppSchedule><Task><AppVersion></AppVersion></Task></AppSchedule>"#;
+        assert_eq!(parse_auto_update_version(empty).unwrap(), None);
+        let bom = format!("\u{feff}{xml}");
+        assert_eq!(
+            parse_auto_update_version(&bom).unwrap(),
+            Some("5.8.5".into())
+        );
+        let declared = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?><AppSchedule><Task><AppVersion>5.8.5</AppVersion></Task></AppSchedule>";
+        assert_eq!(
+            parse_auto_update_version(declared).unwrap(),
+            Some("5.8.5".into())
+        );
+    }
+
+    #[test]
+    fn auto_update_xml_rejects_bad_input() {
+        let invalid = r#"<AppSchedule><Task><AppVersion>bad</AppVersion></Task></AppSchedule>"#;
+        assert!(parse_auto_update_version(invalid).is_err());
+        let missing = r#"<AppSchedule><Task></Task></AppSchedule>"#;
+        assert!(parse_auto_update_version(missing).is_err());
+        let duplicate = r#"<AppSchedule><Task><AppVersion>5.8.5</AppVersion><AppVersion>5.8.6</AppVersion></Task></AppSchedule>"#;
+        assert!(parse_auto_update_version(duplicate).is_err());
+        let doctype = "<!DOCTYPE AppSchedule [ <!ELEMENT AppSchedule ANY> ]><AppSchedule/>";
+        assert!(parse_auto_update_version(doctype).is_err());
+    }
+
+    #[test]
     fn last_result_ok() {
         let j = r#"{"Status":"Current","InstalledVersion":"5.8.5","LatestVersion":"5.8.5"}"#;
         let r = parse_last_result(j, None).unwrap();
         assert_eq!(r.status, "Current");
         assert_eq!(r.latest_version.as_deref(), Some("5.8.5"));
+    }
+
+    #[test]
+    fn last_result_extended_fields() {
+        let j = r#"{"Status":"Blocked","InstalledVersion":"5.8.6","LatestVersion":"5.8.6","UserVisibleVersion":"5.8.4","VersionMismatch":true,"BlockedProcesses":["HTKK","Client_VersionUpdate"]}"#;
+        let r = parse_last_result(j, None).unwrap();
+        assert_eq!(r.status, "Blocked");
+        assert_eq!(r.user_visible_version.as_deref(), Some("5.8.4"));
+        assert!(r.version_mismatch);
+        assert_eq!(r.blocked_processes, vec!["HTKK", "Client_VersionUpdate"]);
     }
 
     #[test]
@@ -419,6 +587,51 @@ mod tests {
             last_result: None,
         };
         assert_eq!(pill_state(&i), Pill::Updating);
+        let mut i = base.clone();
+        i.result = Some(SavedResult {
+            status: "Blocked".into(),
+            latest_version: Some("5.9.0".into()),
+            ..Default::default()
+        });
+        assert_eq!(pill_state(&i), Pill::Blocked);
+        let mut i = base.clone();
+        i.user_visible_seen = true;
+        i.user_visible_version = Some("5.8.4".into());
+        i.version_mismatch = true;
+        assert_eq!(pill_state(&i), Pill::Mismatch);
+        let i = StatusInfo {
+            user_visible_seen: true,
+            result: Some(SavedResult {
+                status: "Current".into(),
+                version_mismatch: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(pill_state(&i), Pill::Mismatch);
+        let mut i = base.clone();
+        i.result = Some(SavedResult {
+            status: "Blocked".into(),
+            version_mismatch: true,
+            ..Default::default()
+        });
+        assert_eq!(pill_state(&i), Pill::Blocked);
+        let mut i = base.clone();
+        i.result = Some(SavedResult {
+            status: "Error".into(),
+            stage: Some("ProcessCheck".into()),
+            error: Some("Application process running: HTKK".into()),
+            latest_version: Some("5.9.0".into()),
+            ..Default::default()
+        });
+        assert_eq!(pill_state(&i), Pill::Blocked);
+        let mut i = base.clone();
+        i.result = Some(SavedResult {
+            status: "Blocked".into(),
+            latest_version: Some("5.8.5".into()),
+            ..Default::default()
+        });
+        assert_eq!(pill_state(&i), Pill::Good);
         // latest > installed -> Ready
         let mut i = base.clone();
         i.result = Some(SavedResult {
@@ -431,6 +644,12 @@ mod tests {
         let mut i = base.clone();
         i.result = Some(SavedResult {
             status: "Current".into(),
+            ..Default::default()
+        });
+        assert_eq!(pill_state(&i), Pill::Good);
+        let mut i = base.clone();
+        i.result = Some(SavedResult {
+            status: "Repaired".into(),
             ..Default::default()
         });
         assert_eq!(pill_state(&i), Pill::Good);
