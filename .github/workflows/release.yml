@@ -9,9 +9,7 @@ permissions:
 
 jobs:
   launcher:
-    runs-on:
-      group: Default
-      labels: [self-hosted, Windows, ARM64, mac-server]
+    runs-on: windows-11-arm
     env:
       BUILD_TARGET: x86_64-pc-windows-msvc
     defaults:

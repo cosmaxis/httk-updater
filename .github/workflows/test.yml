@@ -7,9 +7,7 @@ on:
 
 jobs:
   windows:
-    runs-on:
-      group: Default
-      labels: [self-hosted, Windows, ARM64, mac-server]
+    runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -42,9 +40,7 @@ jobs:
         run: .\Test-HttkUpdater.ps1
 
   launcher:
-    runs-on:
-      group: Default
-      labels: [self-hosted, Windows, ARM64, mac-server]
+    runs-on: windows-11-arm
     env:
       BUILD_TARGET: x86_64-pc-windows-msvc
     defaults:
