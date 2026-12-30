@@ -50,10 +50,9 @@ jobs:
       - uses: actions/checkout@v4
 
 
-      # The fleet has no C++ toolchain — provision MSVC Build Tools so
-      # windows-msvc targets can link (rustc locates them via vswhere).
-      # winget is unavailable in the runner's LocalSystem context, so use
-      # the official bootstrapper. No-op once installed.
+      # The GitHub-hosted Windows ARM64 image has no C++ toolchain — provision
+      # MSVC Build Tools so windows-msvc targets can link (rustc locates them
+      # via vswhere). Use the official bootstrapper. No-op once installed.
       - name: Ensure MSVC Build Tools
         shell: pwsh
         run: |
@@ -92,8 +91,8 @@ jobs:
       - name: cargo build --release
         run: cargo build --release --target $env:BUILD_TARGET
 
-      # ARM64 runners have no rc.exe/windres — inject icon + manifest +
-      # version info post-build via Win32 BeginUpdateResource instead.
+      # The Windows ARM64 toolchain has no rc.exe/windres — inject icon +
+      # manifest + version info post-build via Win32 BeginUpdateResource instead.
       - name: Embed resources
         shell: pwsh
         run: |
